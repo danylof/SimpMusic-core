@@ -7,10 +7,12 @@ import com.maxrave.domain.data.model.browse.album.Track
 import com.maxrave.domain.data.model.searchResult.songs.Album
 import com.maxrave.domain.data.model.searchResult.songs.Artist
 import com.maxrave.domain.data.model.searchResult.songs.Thumbnail
-import com.maxrave.domain.mediaservice.handler.PlaylistType
 import com.maxrave.domain.manager.DataStoreManager
 import com.maxrave.domain.mediaservice.handler.MediaPlayerHandler
+import com.maxrave.domain.mediaservice.handler.PlaylistType
 import com.maxrave.domain.mediaservice.handler.QueueData
+import com.maxrave.domain.mediaservice.handler.SimpleMediaState
+import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.utils.LASTFM_RADIO_PLAYLIST_ID
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.kotlinytmusicscraper.YouTube
@@ -27,7 +29,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -37,23 +45,35 @@ import okio.Path.Companion.toPath
 import org.simpmusic.lastfmradio.api.LastfmReadClient
 import org.simpmusic.lastfmradio.api.LastfmReadConfig
 import org.simpmusic.lastfmradio.api.ResponseCache
+import org.simpmusic.lastfmradio.engine.RadioPick
 import org.simpmusic.lastfmradio.engine.RadioTuning
 import org.simpmusic.lastfmradio.engine.StationConfig
+import org.simpmusic.lastfmradio.engine.StationKind
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
 import org.simpmusic.lastfmradio.session.RadioSession
+import org.simpmusic.lastfmradio.session.ResolvedPick
+import org.simpmusic.lastfmradio.session.SavedStation
+import org.simpmusic.lastfmradio.session.isEarlyExit
 
-// LFM-RADIO: fork feature (SPEC §3.4–3.5). Both media handlers' loadMore() delegate here.
+// LFM-RADIO: fork feature (SPEC §3.4–3.5, §4.7). Both media handlers' loadMore() delegate here.
 
 private const val TAG = "LfmRadio"
+
+/** DataStore key of the running station (settings + recent picks), read back after a restart. */
+private const val SAVED_STATION_KEY = "lfm_radio_saved_station"
 
 /**
  * Plays Last.fm stations through the app's queue. One station at a time.
  *
  * This is the only place that knows both sides: the `:lastfmRadio` session, which decides what plays,
  * and upstream's [MediaPlayerHandler], which plays it. Keeping it here lets the hooks in the two
- * handlers stay one branch each, with no station logic copied into them.
+ * handlers stay one branch each, with no station logic copied into them. Restore and feedback need no
+ * hooks at all:
+ * - **Restore.** Upstream already restores the queue with its id. When that queue asks for more, the
+ *   station is rebuilt here from what [persist] saved.
+ * - **Feedback.** Skips and loves are read from the player's and the song's own state flows.
  *
  * Work runs in [scope] rather than a caller's scope, so a batch keeps resolving when the screen that
  * asked for it goes away. [lock] guards [station], and it is also how a second loadMore() call arriving
@@ -64,6 +84,7 @@ private const val TAG = "LfmRadio"
  */
 class LastfmRadioQueue(
     private val dataStoreManager: DataStoreManager,
+    private val songRepository: SongRepository,
     private val youTube: YouTube,
     private val readConfig: () -> LastfmReadConfig?,
     private val tuning: RadioTuning = RadioTuning(),
@@ -91,6 +112,9 @@ class LastfmRadioQueue(
     /** One line for the queue UI (SPEC §3.4), set while the station is covering with YouTube's radio. */
     val notice: StateFlow<String?> = _notice.asStateFlow()
 
+    /** Whether this build has a Last.fm read key at all; the station picker says so when it doesn't. */
+    val isAvailable: Boolean get() = client != null
+
     sealed interface StartResult {
         data object Started : StartResult
 
@@ -108,8 +132,13 @@ class LastfmRadioQueue(
         val session: RadioSession,
         /** The session's own scope, cancelled when another station starts, so its expansion stops calling Last.fm. */
         val scope: CoroutineScope,
-        var next: Deferred<List<Track>>,
-    )
+        var next: Deferred<List<ResolvedPick<Track>>>,
+    ) {
+        /** Each queued track's pick, by videoId, for feedback. An atomic reference: written by batches, read by observers. */
+        val picks = MutableStateFlow<Map<String, ResolvedPick<Track>>>(emptyMap())
+
+        fun remember(batch: List<ResolvedPick<Track>>) = picks.update { it + batch.associateBy { resolved -> resolved.match.videoId } }
+    }
 
     /** Starts [config] in the background and reports how it went. */
     fun launch(
@@ -128,19 +157,21 @@ class LastfmRadioQueue(
         config: StationConfig,
         handler: MediaPlayerHandler,
     ): StartResult {
-        val client = client ?: return StartResult.NoApiKey
-        val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return StartResult.NotLoggedIn
-        val stationScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
-        val session = RadioSession(config, LastfmRadioDataSource(client, user), stationScope, tuning)
+        val (session, stationScope) =
+            when (val opened = open(config, restored = emptyList())) {
+                is Opened.Ready -> opened.session to opened.scope
+                is Opened.Failed -> return opened.result
+            }
         val first = resolveBatch(session)
         if (first.isEmpty()) {
             stationScope.cancel()
             return StartResult.NothingPlayable
         }
-        val playlistId = "${LASTFM_RADIO_PLAYLIST_ID}_${config.kind.name}"
+        val playlistId = playlistIdOf(config.kind)
+        val tracks = first.map { it.match }
         lock.withLock {
             station?.scope?.cancel()
-            station = Station(playlistId, session, stationScope, prefetch(stationScope, session))
+            station = install(playlistId, session, stationScope, first, handler)
         }
         _notice.value = null
         // The player is driven from the main thread (Android's player requires it); upstream switches
@@ -149,17 +180,17 @@ class LastfmRadioQueue(
             handler.reset()
             handler.setQueueData(
                 QueueData.Data(
-                    listTracks = first,
-                    firstPlayedTrack = first.first(),
+                    listTracks = tracks,
+                    firstPlayedTrack = tracks.first(),
                     playlistId = playlistId,
-                    playlistName = "Last.fm Radio · ${config.kind.label()}",
+                    playlistName = stationName(config),
                     playlistType = PlaylistType.RADIO,
                     continuation = null,
                 ),
             )
-            handler.loadMediaItem(first.first(), Config.PLAYLIST_CLICK, 0)
+            handler.loadMediaItem(tracks.first(), Config.PLAYLIST_CLICK, 0)
         }
-        Logger.i(TAG, "Started ${config.kind} with ${first.size} tracks")
+        Logger.i(TAG, "Started ${config.kind} with ${tracks.size} tracks")
         return StartResult.Started
     }
 
@@ -176,10 +207,9 @@ class LastfmRadioQueue(
             // A batch is already on its way; the paging trigger fires again once it lands.
             if (!lock.tryLock()) return@launch
             try {
-                val active = station?.takeIf { it.playlistId == playlistId }
+                val active = station?.takeIf { it.playlistId == playlistId } ?: restore(playlistId, handler)
                 if (active == null) {
-                    // A queue restored after a restart has no session yet; rebuilding one is SPEC §8.4.
-                    fallBack(handler, "No Last.fm station is running")
+                    fallBack(handler, "Last.fm station couldn't be restored, playing YouTube radio")
                     return@launch
                 }
                 repeat(tuning.failedBatchesBeforeFallback) { attempt ->
@@ -187,7 +217,9 @@ class LastfmRadioQueue(
                     active.next = prefetch(active.scope, active.session)
                     if (batch.isNotEmpty()) {
                         _notice.value = null
-                        withContext(Dispatchers.Main) { handler.loadMoreCatalog(ArrayList(batch)) }
+                        active.remember(batch)
+                        active.scope.launch { persist(active) }
+                        withContext(Dispatchers.Main) { handler.loadMoreCatalog(ArrayList(batch.map { it.match })) }
                         return@launch
                     }
                     Logger.w(TAG, "Empty batch (attempt ${attempt + 1})")
@@ -198,6 +230,114 @@ class LastfmRadioQueue(
                 lock.unlock()
             }
         }
+    }
+
+    /** The station a restored queue belongs to, rebuilt from [SAVED_STATION_KEY]; called under [lock]. */
+    private suspend fun restore(
+        playlistId: String,
+        handler: MediaPlayerHandler,
+    ): Station? {
+        val saved = SavedStation.decode(dataStoreManager.getString(SAVED_STATION_KEY).first()) ?: return null
+        val config = saved.config()?.takeIf { playlistIdOf(it.kind) == playlistId } ?: return null
+        val opened = open(config, restored = saved.picks()) as? Opened.Ready ?: return null
+        Logger.i(TAG, "Restored ${config.kind} with ${saved.history.size} past picks")
+        station?.scope?.cancel()
+        return install(playlistId, opened.session, opened.scope, first = emptyList(), handler).also { station = it }
+    }
+
+    private sealed interface Opened {
+        class Ready(
+            val session: RadioSession,
+            val scope: CoroutineScope,
+        ) : Opened
+
+        class Failed(
+            val result: StartResult,
+        ) : Opened
+    }
+
+    private suspend fun open(
+        config: StationConfig,
+        restored: List<RadioPick>,
+    ): Opened {
+        val client = client ?: return Opened.Failed(StartResult.NoApiKey)
+        val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return Opened.Failed(StartResult.NotLoggedIn)
+        val stationScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
+        val session = RadioSession(config, LastfmRadioDataSource(client, user), stationScope, tuning, restoredHistory = restored)
+        return Opened.Ready(session, stationScope)
+    }
+
+    /** Makes the station current: next batch on its way, state saved, feedback watched. */
+    private fun install(
+        playlistId: String,
+        session: RadioSession,
+        stationScope: CoroutineScope,
+        first: List<ResolvedPick<Track>>,
+        handler: MediaPlayerHandler,
+    ): Station =
+        Station(playlistId, session, stationScope, prefetch(stationScope, session)).also {
+            it.remember(first)
+            stationScope.launch { persist(it) }
+            watchFeedback(it, handler)
+        }
+
+    private suspend fun persist(station: Station) {
+        val saved = SavedStation.of(station.session.station, station.session.history(), tuning)
+        dataStoreManager.putString(SAVED_STATION_KEY, saved.encode())
+    }
+
+    /**
+     * Session feedback (§4.7), read from state upstream already publishes:
+     * - **Skip:** the current track changed before the old one reached its end. The session then
+     *   ignores anything heard for 30 s or more.
+     * - **Love:** the playing track's liked flag turned on. Upstream sends that love to Last.fm itself.
+     */
+    private fun watchFeedback(
+        station: Station,
+        handler: MediaPlayerHandler,
+    ) {
+        station.scope.launch {
+            var current = handler.nowPlaying.value?.mediaId
+            var positionMillis = 0L
+            merge(
+                handler.nowPlaying.map { PlayerEvent.Now(it?.mediaId) },
+                handler.simpleMediaState.filterIsInstance<SimpleMediaState.Progress>().map { PlayerEvent.Position(it.progress) },
+            ).collect { event ->
+                when (event) {
+                    is PlayerEvent.Position -> positionMillis = event.millis
+                    is PlayerEvent.Now ->
+                        if (event.videoId != current) {
+                            val left = current?.let { station.picks.value[it] }
+                            if (left != null && isEarlyExit(positionMillis, left.match.durationSeconds, tuning)) {
+                                station.session.onSkipped(left.pick, (positionMillis / 1000).toInt())
+                            }
+                            current = event.videoId
+                            positionMillis = 0L
+                        }
+                }
+            }
+        }
+        station.scope.launch {
+            val loved = mutableSetOf<String>()
+            handler.nowPlaying.map { it?.mediaId }.distinctUntilChanged().collectLatest { videoId ->
+                val resolved = videoId?.let { station.picks.value[it] } ?: return@collectLatest
+                var wasLiked: Boolean? = null
+                songRepository.getSongAsFlow(videoId).map { it?.liked == true }.distinctUntilChanged().collect { liked ->
+                    if (wasLiked == false && liked && loved.add(videoId)) station.session.onLoved(resolved.pick)
+                    wasLiked = liked
+                }
+            }
+        }
+    }
+
+    private sealed interface PlayerEvent {
+        data class Now(
+            val videoId: String?,
+        ) : PlayerEvent
+
+        data class Position(
+            val millis: Long,
+        ) : PlayerEvent
     }
 
     /** Once, for the last track; the next loadMore() tries the station again. */
@@ -214,11 +354,11 @@ class LastfmRadioQueue(
     private fun prefetch(
         stationScope: CoroutineScope,
         session: RadioSession,
-    ): Deferred<List<Track>> = stationScope.async { resolveBatch(session) }
+    ): Deferred<List<ResolvedPick<Track>>> = stationScope.async { resolveBatch(session) }
 
-    private suspend fun resolveBatch(session: RadioSession): List<Track> =
+    private suspend fun resolveBatch(session: RadioSession): List<ResolvedPick<Track>> =
         try {
-            session.nextBatch(tuning.batchSize) { pick -> matcher.match(pick)?.toTrack() }.map { it.match }
+            session.nextBatch(tuning.batchSize) { pick -> matcher.match(pick)?.toTrack() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -239,7 +379,19 @@ class LastfmRadioQueue(
     }
 }
 
-private fun org.simpmusic.lastfmradio.engine.StationKind.label(): String = name.lowercase().replace('_', ' ').replaceFirstChar { it.uppercase() }
+private fun playlistIdOf(kind: StationKind) = "${LASTFM_RADIO_PLAYLIST_ID}_${kind.name}"
+
+/** The queue header's title, e.g. "Last.fm Radio · Discovery" or "Last.fm Radio · Similar to Low". */
+private fun stationName(config: StationConfig): String {
+    val station =
+        when (config.kind) {
+            StationKind.LIBRARY -> "Library"
+            StationKind.MIX -> "Mix"
+            StationKind.DISCOVERY -> "Discovery"
+            StationKind.SIMILAR_ARTIST -> "Similar to ${config.seedArtist}"
+        }
+    return "Last.fm Radio · $station"
+}
 
 private fun Track.toCandidate() =
     MatchCandidate(

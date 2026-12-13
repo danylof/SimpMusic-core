@@ -143,5 +143,5 @@ val repositoryModule =
         }
 
         // LFM-RADIO: Last.fm Radio queue (SPEC §3.5). The API key comes from the app module, which owns BuildKonfig.
-        single { LastfmRadioQueue(dataStoreManager = get(), youTube = get(), readConfig = { getOrNull<LastfmReadConfig>() }) }
+        single { LastfmRadioQueue(dataStoreManager = get(), songRepository = get(), youTube = get(), readConfig = { getOrNull<LastfmReadConfig>() }) }
     }
