@@ -53,3 +53,11 @@ fun String.isRadioMix(): Boolean = RADIO_MIX_ID_PREFIXES.any { startsWith(it) }
  * the radio of its last track once the list runs out, whether or not Endless queue is on.
  */
 const val REPLAY_MIX_PLAYLIST_ID = "RDSIMPMUSICREPLAY"
+
+// LFM-RADIO: Last.fm Radio stations (SPEC §3.4). Made up like REPLAY_MIX_PLAYLIST_ID, so it must
+// never reach YouTube either; a station id is this plus "_<KIND>". It starts with `RD`, so
+// isEndlessQueueId() treats it as a radio, but the station extends itself instead of turning into
+// the radio of its last track.
+const val LASTFM_RADIO_PLAYLIST_ID = "RDSIMPLASTFM"
+
+fun String.isLastfmRadioId(): Boolean = startsWith(LASTFM_RADIO_PLAYLIST_ID)

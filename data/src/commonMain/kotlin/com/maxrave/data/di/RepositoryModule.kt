@@ -13,6 +13,8 @@ import com.maxrave.data.repository.CommonRepositoryImpl
 import com.maxrave.data.repository.DiscordRepositoryImpl
 import com.maxrave.data.repository.HomeRepositoryImpl
 import com.maxrave.data.repository.ImportRepositoryImpl
+import com.maxrave.data.lastfmradio.LastfmRadioQueue // LFM-RADIO
+import org.simpmusic.lastfmradio.api.LastfmReadConfig // LFM-RADIO
 import com.maxrave.data.repository.LocalPlaylistRepositoryImpl
 import com.maxrave.data.repository.LyricsCanvasRepositoryImpl
 import com.maxrave.data.repository.PlaylistRepositoryImpl
@@ -139,4 +141,7 @@ val repositoryModule =
         single<UsageStatisticsRepository> {
             UsageStatisticsRepositoryImpl(createLocalDataStore("usage_statistics"))
         }
+
+        // LFM-RADIO: Last.fm Radio queue (SPEC §3.5). The API key comes from the app module, which owns BuildKonfig.
+        single { LastfmRadioQueue(dataStoreManager = get(), youTube = get(), readConfig = { getOrNull<LastfmReadConfig>() }) }
     }

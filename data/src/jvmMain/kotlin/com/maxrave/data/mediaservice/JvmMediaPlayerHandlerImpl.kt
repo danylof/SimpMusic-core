@@ -74,6 +74,8 @@ import com.maxrave.domain.utils.REPLAY_MIX_PLAYLIST_ID
 import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.isEndlessQueueId
+import com.maxrave.domain.utils.isLastfmRadioId // LFM-RADIO
+import com.maxrave.data.lastfmradio.LastfmRadioQueue // LFM-RADIO
 import com.maxrave.domain.utils.toArrayListTrack
 import com.maxrave.domain.utils.toListName
 import com.maxrave.domain.utils.toSongEntity
@@ -240,6 +242,9 @@ class JvmMediaPlayerHandlerImpl(
     }
 
     override val player: MediaPlayerInterface = getKoin().get()
+
+    // LFM-RADIO: Last.fm stations extend their own queue (SPEC §3.4). Lazy: DI creates this handler at start.
+    private val lastfmRadioQueue: LastfmRadioQueue by lazy { getKoin().get() }
 
     @Volatile
     private var discordRPC: RichPresenceClient? = null
@@ -907,7 +912,7 @@ class JvmMediaPlayerHandlerImpl(
 
     /** The queue id the watch-time reports carry: none for the local Replay Mix, a made-up id. */
     private val reportedPlaylistId: String?
-        get() = queueData.value.data.playlistId?.takeUnless { it == REPLAY_MIX_PLAYLIST_ID }
+        get() = queueData.value.data.playlistId?.takeUnless { it == REPLAY_MIX_PLAYLIST_ID || it.isLastfmRadioId() } // LFM-RADIO: made-up id
 
     private fun initPlayback(
         playback: String?,
@@ -1566,6 +1571,11 @@ class JvmMediaPlayerHandlerImpl(
         // Local: LC-PlaylistID
         val playlistId = _queueData.value.data.playlistId ?: return
         Logger.w("Check loadMore", playlistId.toString())
+        // LFM-RADIO: a station asks its session for the next batch; it never turns into a YouTube radio.
+        if (playlistId.isLastfmRadioId()) {
+            lastfmRadioQueue.loadMore(this, playlistId)
+            return
+        }
         val continuation = _queueData.value.data.continuation
         Logger.w("Check loadMore", continuation.toString())
         if (continuation != null) {

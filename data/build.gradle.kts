@@ -85,6 +85,8 @@ kotlin {
                 implementation(projects.listenTogether)
                 // ListenBrainz needs no app secret, so every build carries it.
                 implementation(projects.listenbrainz)
+                // LFM-RADIO: Last.fm Radio engine and read client (SPEC §3.1); lives in the parent repo, like :lastfm.
+                implementation(projects.lastfmRadio)
 
                 // Last.fm (gated: real scrobbler for full builds, no-op stub for FOSS builds)
                 if (isFullBuild) {
