@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.first
@@ -45,10 +46,13 @@ import okio.Path.Companion.toPath
 import org.simpmusic.lastfmradio.api.LastfmReadClient
 import org.simpmusic.lastfmradio.api.LastfmReadConfig
 import org.simpmusic.lastfmradio.api.ResponseCache
+import org.simpmusic.lastfmradio.engine.ArtistKey
+import org.simpmusic.lastfmradio.engine.Familiarity
 import org.simpmusic.lastfmradio.engine.RadioPick
 import org.simpmusic.lastfmradio.engine.RadioTuning
 import org.simpmusic.lastfmradio.engine.StationConfig
 import org.simpmusic.lastfmradio.engine.StationKind
+import org.simpmusic.lastfmradio.engine.TrackKey
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
@@ -173,6 +177,67 @@ class LastfmRadioQueue(
             station?.scope?.cancel()
             station = install(playlistId, session, stationScope, first, handler)
         }
+        play(handler, tracks, playlistId, stationName(config))
+        Logger.i(TAG, "Started ${config.kind} with ${tracks.size} tracks")
+        return StartResult.Started
+    }
+
+    /** [startFromSong] in the background, for the song menu, which closes at once. */
+    fun launchFromSong(
+        config: StationConfig,
+        lead: Track,
+        handler: MediaPlayerHandler,
+        onResult: (StartResult) -> Unit,
+    ) {
+        scope.launch { onResult(startFromSong(config, lead, handler)) }
+    }
+
+    /**
+     * Song radio: [lead] plays at once, then a Similar-to station around its artist ([config]'s seed).
+     *
+     * Unlike [start] it doesn't wait for a first batch, because the song itself is the first track;
+     * [keepAhead] fetches the batch while it plays. The song starts the session's history, so the
+     * station won't hand it out again and keeps the usual spacing after its artist.
+     */
+    suspend fun startFromSong(
+        config: StationConfig,
+        lead: Track,
+        handler: MediaPlayerHandler,
+    ): StartResult {
+        val seed = config.seedArtist ?: return StartResult.NothingPlayable
+        val leadPick =
+            RadioPick(
+                artist = seed,
+                title = lead.title,
+                durationSeconds = lead.durationSeconds,
+                artistKey = ArtistKey.of(seed),
+                trackKey = TrackKey.of(seed, lead.title),
+                familiarity = Familiarity.KNOWN,
+                score = 0.0,
+                listeners = null,
+            )
+        val (session, stationScope) =
+            when (val opened = open(config, restored = listOf(leadPick))) {
+                is Opened.Ready -> opened.session to opened.scope
+                is Opened.Failed -> return opened.result
+            }
+        val playlistId = playlistIdOf(config.kind)
+        lock.withLock {
+            station?.scope?.cancel()
+            station = install(playlistId, session, stationScope, first = emptyList(), handler)
+        }
+        play(handler, listOf(lead), playlistId, "Last.fm Radio · ${lead.title}")
+        Logger.i(TAG, "Started song radio from ${lead.videoId}, seed $seed")
+        return StartResult.Started
+    }
+
+    /** Replaces the queue with [tracks] and plays the first, the way Replay Mix starts. */
+    private suspend fun play(
+        handler: MediaPlayerHandler,
+        tracks: List<Track>,
+        playlistId: String,
+        name: String,
+    ) {
         _notice.value = null
         // The player is driven from the main thread (Android's player requires it); upstream switches
         // there the same way before it adds media items.
@@ -183,15 +248,13 @@ class LastfmRadioQueue(
                     listTracks = tracks,
                     firstPlayedTrack = tracks.first(),
                     playlistId = playlistId,
-                    playlistName = stationName(config),
+                    playlistName = name,
                     playlistType = PlaylistType.RADIO,
                     continuation = null,
                 ),
             )
             handler.loadMediaItem(tracks.first(), Config.PLAYLIST_CLICK, 0)
         }
-        Logger.i(TAG, "Started ${config.kind} with ${tracks.size} tracks")
-        return StartResult.Started
     }
 
     /**
@@ -204,7 +267,7 @@ class LastfmRadioQueue(
         playlistId: String,
     ) {
         scope.launch {
-            // A batch is already on its way; the paging trigger fires again once it lands.
+            // A batch is already on its way; keepAhead() checks again once it lands.
             if (!lock.tryLock()) return@launch
             try {
                 val active = station?.takeIf { it.playlistId == playlistId } ?: restore(playlistId, handler)
@@ -219,7 +282,12 @@ class LastfmRadioQueue(
                         _notice.value = null
                         active.remember(batch)
                         active.scope.launch { persist(active) }
-                        withContext(Dispatchers.Main) { handler.loadMoreCatalog(ArrayList(batch.map { it.match })) }
+                        withContext(Dispatchers.Main) {
+                            // If the queue ran dry, playback stopped at its end: start again at the first new track.
+                            val resumeAt = handler.player.mediaItemCount.takeIf { handler.simpleMediaState.value is SimpleMediaState.Ended }
+                            handler.loadMoreCatalog(ArrayList(batch.map { it.match }))
+                            resumeAt?.let { handler.playMediaItemInMediaSource(it) }
+                        }
                         return@launch
                     }
                     Logger.w(TAG, "Empty batch (attempt ${attempt + 1})")
@@ -279,7 +347,32 @@ class LastfmRadioQueue(
             it.remember(first)
             stationScope.launch { persist(it) }
             watchFeedback(it, handler)
+            keepAhead(it, handler)
         }
+
+    /**
+     * Keeps [RadioTuning.tracksAhead] tracks queued after the current one, so the queue shows what's
+     * coming and Next always has somewhere to go.
+     *
+     * Upstream's paging trigger isn't enough on its own: it runs only on a track change, and it skips
+     * queues of 3 tracks or fewer. A station's first batch is often that short, because the session
+     * hands over what it has while it is still expanding. Every batch that lands changes the queue, so
+     * this checks again until the gap is filled. A batch that adds nothing changes nothing, so it waits
+     * for the next track change rather than spinning.
+     */
+    private fun keepAhead(
+        station: Station,
+        handler: MediaPlayerHandler,
+    ) {
+        station.scope.launch {
+            // combine re-emits whenever either flow changes; null while another queue is playing.
+            combine(handler.queueData, handler.currentSongIndex) { queue, index ->
+                queue?.data?.takeIf { it.playlistId == station.playlistId }?.let { it.listTracks.size - index - 1 }
+            }.distinctUntilChanged().collect { ahead ->
+                if (ahead != null && ahead < tuning.tracksAhead) loadMore(handler, station.playlistId)
+            }
+        }
+    }
 
     private suspend fun persist(station: Station) {
         val saved = SavedStation.of(station.session.station, station.session.history(), tuning)
