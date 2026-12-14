@@ -58,12 +58,14 @@ import org.simpmusic.lastfmradio.engine.StationConfig
 import org.simpmusic.lastfmradio.engine.StationKind
 import org.simpmusic.lastfmradio.engine.TrackKey
 import org.simpmusic.lastfmradio.engine.suggestArtists
+import org.simpmusic.lastfmradio.engine.suggestGenre
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
 import org.simpmusic.lastfmradio.session.RadioSession
 import org.simpmusic.lastfmradio.session.ResolvedPick
 import org.simpmusic.lastfmradio.session.SavedStation
+import org.simpmusic.lastfmradio.session.genresOf
 import org.simpmusic.lastfmradio.session.isEarlyExit
 import kotlin.random.Random
 
@@ -307,17 +309,17 @@ class LastfmRadioQueue(
     }
 
     /**
-     * Artists for the Home panel (SPEC §5.1), drawn from three of the user's charts. Null without a key
-     * or a login, or when a chart didn't load: suggesting from partial charts could offer an artist
-     * played last week as "not played lately".
+     * The Home panel (SPEC §5.1): three artists drawn from the user's charts, plus one of their genres.
+     * Null without a key or a login, or when a chart didn't load: suggesting from partial charts could
+     * offer an artist played last week as "not played lately". A genre that can't be worked out is
+     * just left null.
      */
     suspend fun suggestions(
         avoid: Collection<String>,
+        avoidGenre: String? = null,
         random: Random = Random.Default,
     ): RadioSuggestions? {
-        val client = client ?: return null
-        val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return null
-        val source = LastfmRadioDataSource(client, user)
+        val source = readSource() ?: return null
         val charts =
             coroutineScope {
                 listOf(LastfmPeriod.WEEK, LastfmPeriod.QUARTER, LastfmPeriod.OVERALL)
@@ -326,7 +328,26 @@ class LastfmRadioQueue(
             }
         val (week, quarter, overall) = charts
         if (week == null || quarter == null || overall == null) return null
-        return random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
+        val artists = random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
+        val genre = random.suggestGenre(source.genresOf(overall, tuning), listOfNotNull(avoidGenre))
+        return artists.copy(genre = genre)
+    }
+
+    /**
+     * The user's top genres, strongest first, for the picker's Tag suggestions (SPEC §2 Tag). Empty
+     * without a key or a login, or when Last.fm is unreachable and nothing is cached.
+     */
+    suspend fun userGenres(): List<String> {
+        val source = readSource() ?: return emptyList()
+        // The same chart request every station's cold start makes, so it's usually cached.
+        val overall = source.topArtists(LastfmPeriod.OVERALL, tuning.topArtistsPerPeriod) ?: return emptyList()
+        return source.genresOf(overall, tuning)
+    }
+
+    private suspend fun readSource(): LastfmRadioDataSource? {
+        val client = client ?: return null
+        val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return null
+        return LastfmRadioDataSource(client, user)
     }
 
     /** The station a restored queue belongs to, rebuilt from [SAVED_STATION_KEY]; called under [lock]. */
@@ -511,6 +532,7 @@ private fun stationName(config: StationConfig): String {
             StationKind.MIX -> "Mix"
             StationKind.DISCOVERY -> "Discovery"
             StationKind.SIMILAR_ARTIST -> "Similar to ${config.seedArtist}"
+            StationKind.TAG -> "Tag: ${config.seedTag}"
         }
     return "Last.fm Radio · $station"
 }
