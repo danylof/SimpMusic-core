@@ -58,7 +58,7 @@ import org.simpmusic.lastfmradio.engine.StationConfig
 import org.simpmusic.lastfmradio.engine.StationKind
 import org.simpmusic.lastfmradio.engine.TrackKey
 import org.simpmusic.lastfmradio.engine.suggestArtists
-import org.simpmusic.lastfmradio.engine.suggestGenre
+import org.simpmusic.lastfmradio.engine.suggestGenres
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
@@ -309,14 +309,14 @@ class LastfmRadioQueue(
     }
 
     /**
-     * The Home panel (SPEC §5.1): three artists drawn from the user's charts, plus one of their genres.
-     * Null without a key or a login, or when a chart didn't load: suggesting from partial charts could
-     * offer an artist played last week as "not played lately". A genre that can't be worked out is
-     * just left null.
+     * The Home panel (SPEC §5.1): artists of three kinds drawn from the user's charts, plus some of their
+     * genres. Null without a key or a login, or when a chart didn't load: suggesting from partial charts
+     * could offer an artist played last week as "not played lately". Genres that can't be worked out
+     * are just left empty. [avoid] and [avoidGenres] are the previous panel's picks.
      */
     suspend fun suggestions(
         avoid: Collection<String>,
-        avoidGenre: String? = null,
+        avoidGenres: Collection<String> = emptyList(),
         random: Random = Random.Default,
     ): RadioSuggestions? {
         val source = readSource() ?: return null
@@ -329,8 +329,8 @@ class LastfmRadioQueue(
         val (week, quarter, overall) = charts
         if (week == null || quarter == null || overall == null) return null
         val artists = random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
-        val genre = random.suggestGenre(source.genresOf(overall, tuning), listOfNotNull(avoidGenre))
-        return artists.copy(genre = genre)
+        val genres = random.suggestGenres(source.genresOf(overall, tuning), tuning.suggestPerKind, avoidGenres)
+        return artists.copy(genres = genres)
     }
 
     /**
