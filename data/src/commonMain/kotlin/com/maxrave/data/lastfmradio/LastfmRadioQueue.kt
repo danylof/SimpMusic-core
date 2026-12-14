@@ -24,7 +24,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -43,16 +45,19 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okio.Path
 import okio.Path.Companion.toPath
+import org.simpmusic.lastfmradio.api.LastfmPeriod
 import org.simpmusic.lastfmradio.api.LastfmReadClient
 import org.simpmusic.lastfmradio.api.LastfmReadConfig
 import org.simpmusic.lastfmradio.api.ResponseCache
 import org.simpmusic.lastfmradio.engine.ArtistKey
 import org.simpmusic.lastfmradio.engine.Familiarity
 import org.simpmusic.lastfmradio.engine.RadioPick
+import org.simpmusic.lastfmradio.engine.RadioSuggestions
 import org.simpmusic.lastfmradio.engine.RadioTuning
 import org.simpmusic.lastfmradio.engine.StationConfig
 import org.simpmusic.lastfmradio.engine.StationKind
 import org.simpmusic.lastfmradio.engine.TrackKey
+import org.simpmusic.lastfmradio.engine.suggestArtists
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
@@ -60,6 +65,7 @@ import org.simpmusic.lastfmradio.session.RadioSession
 import org.simpmusic.lastfmradio.session.ResolvedPick
 import org.simpmusic.lastfmradio.session.SavedStation
 import org.simpmusic.lastfmradio.session.isEarlyExit
+import kotlin.random.Random
 
 // LFM-RADIO: fork feature (SPEC §3.4–3.5, §4.7). Both media handlers' loadMore() delegate here.
 
@@ -298,6 +304,29 @@ class LastfmRadioQueue(
                 lock.unlock()
             }
         }
+    }
+
+    /**
+     * Artists for the Home panel (SPEC §5.1), drawn from three of the user's charts. Null without a key
+     * or a login, or when a chart didn't load: suggesting from partial charts could offer an artist
+     * played last week as "not played lately".
+     */
+    suspend fun suggestions(
+        avoid: Collection<String>,
+        random: Random = Random.Default,
+    ): RadioSuggestions? {
+        val client = client ?: return null
+        val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return null
+        val source = LastfmRadioDataSource(client, user)
+        val charts =
+            coroutineScope {
+                listOf(LastfmPeriod.WEEK, LastfmPeriod.QUARTER, LastfmPeriod.OVERALL)
+                    .map { period -> async { source.topArtists(period, tuning.suggestChartLimit) } }
+                    .awaitAll()
+            }
+        val (week, quarter, overall) = charts
+        if (week == null || quarter == null || overall == null) return null
+        return random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
     }
 
     /** The station a restored queue belongs to, rebuilt from [SAVED_STATION_KEY]; called under [lock]. */
