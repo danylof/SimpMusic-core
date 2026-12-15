@@ -54,11 +54,13 @@ import org.simpmusic.lastfmradio.engine.Familiarity
 import org.simpmusic.lastfmradio.engine.RadioPick
 import org.simpmusic.lastfmradio.engine.RadioSuggestions
 import org.simpmusic.lastfmradio.engine.RadioTuning
+import org.simpmusic.lastfmradio.engine.Released
 import org.simpmusic.lastfmradio.engine.StationConfig
 import org.simpmusic.lastfmradio.engine.StationKind
 import org.simpmusic.lastfmradio.engine.TrackKey
 import org.simpmusic.lastfmradio.engine.suggestArtists
 import org.simpmusic.lastfmradio.engine.suggestGenres
+import org.simpmusic.lastfmradio.match.CachingReleaseCatalog
 import org.simpmusic.lastfmradio.match.CachingTrackMatcher
 import org.simpmusic.lastfmradio.match.MatchCandidate
 import org.simpmusic.lastfmradio.session.LastfmRadioDataSource
@@ -118,6 +120,11 @@ class LastfmRadioQueue(
 
     private val matcher by lazy {
         CachingTrackMatcher(search = ::searchSongs, cache = ResponseCache(cacheRoot?.div("matches")), tuning = tuning)
+    }
+
+    // One instance for every station, so its cache lock is shared too.
+    private val releaseCatalog by lazy {
+        CachingReleaseCatalog(YouTubeReleaseCatalog(youTube), ResponseCache(cacheRoot?.div("releases")), tuning)
     }
 
     private val _notice = MutableStateFlow<String?>(null)
@@ -335,9 +342,12 @@ class LastfmRadioQueue(
         // Page 1 of the library is the overall chart above, so only the later pages are new requests.
         val library = source.libraryArtists(tuning.libraryChartLimit, tuning.libraryChartPages) ?: overall
         val nearby = source.nearbyGenresOf(library, own, tuning)
+        val genres = random.suggestGenres(own, tuning.suggestPerKind, avoidGenres)
         return artists.copy(
-            genres = random.suggestGenres(own, tuning.suggestPerKind, avoidGenres),
+            genres = genres,
             nearby = random.suggestGenres(nearby, tuning.suggestPerKind, avoidGenres),
+            // New releases in the user's genres: others than the Genre cards', while there are others.
+            fresh = random.suggestGenres(own, tuning.suggestPerKind, avoidGenres + genres),
         )
     }
 
@@ -400,7 +410,8 @@ class LastfmRadioQueue(
         val client = client ?: return Opened.Failed(StartResult.NoApiKey)
         val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return Opened.Failed(StartResult.NotLoggedIn)
         val stationScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
-        val session = RadioSession(config, LastfmRadioDataSource(client, user), stationScope, tuning, restoredHistory = restored)
+        val session =
+            RadioSession(config, LastfmRadioDataSource(client, user), stationScope, tuning, restoredHistory = restored, catalog = releaseCatalog)
         return Opened.Ready(session, stationScope)
     }
 
@@ -520,7 +531,8 @@ class LastfmRadioQueue(
 
     private suspend fun resolveBatch(session: RadioSession): List<ResolvedPick<Track>> =
         try {
-            session.nextBatch(tuning.batchSize) { pick -> matcher.match(pick)?.toTrack() }
+            // A Released-filter pick comes with its recording from the release page: nothing to match.
+            session.nextBatch(tuning.batchSize) { pick -> (pick.match ?: matcher.match(pick))?.toTrack() }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -553,10 +565,21 @@ private fun stationName(config: StationConfig): String {
             StationKind.SIMILAR_ARTIST -> "Similar to ${config.seedArtist}"
             StationKind.TAG -> "Tag: ${config.seedTag}"
         }
-    return "Last.fm Radio · $station"
+    val released =
+        when (config.released) {
+            Released.ANY -> null
+            Released.RECENT -> "new releases"
+            Released.Y2020S -> "2020s"
+            Released.Y2010S -> "2010s"
+            Released.Y2000S -> "2000s"
+            Released.Y1990S -> "1990s"
+            Released.Y1980S -> "1980s"
+            Released.EARLIER -> "before 1980"
+        }
+    return listOfNotNull("Last.fm Radio", station, released).joinToString(" · ")
 }
 
-private fun Track.toCandidate() =
+internal fun Track.toCandidate() =
     MatchCandidate(
         videoId = videoId,
         title = title,
