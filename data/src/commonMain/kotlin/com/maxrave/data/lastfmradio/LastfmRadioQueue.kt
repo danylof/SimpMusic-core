@@ -66,6 +66,7 @@ import org.simpmusic.lastfmradio.session.RadioSession
 import org.simpmusic.lastfmradio.session.ResolvedPick
 import org.simpmusic.lastfmradio.session.SavedStation
 import org.simpmusic.lastfmradio.session.genresOf
+import org.simpmusic.lastfmradio.session.nearbyGenresOf
 import org.simpmusic.lastfmradio.session.isEarlyExit
 import kotlin.random.Random
 
@@ -310,9 +311,10 @@ class LastfmRadioQueue(
 
     /**
      * The Home panel (SPEC §5.1): artists of three kinds drawn from the user's charts, plus some of their
-     * genres. Null without a key or a login, or when a chart didn't load: suggesting from partial charts
-     * could offer an artist played last week as "not played lately". Genres that can't be worked out
-     * are just left empty. [avoid] and [avoidGenres] are the previous panel's picks.
+     * genres and of the genres next to them. Null without a key or a login, or when a chart didn't
+     * load: suggesting from partial charts could offer an artist played last week as "not played
+     * lately". Genres that can't be worked out are just left empty. [avoid] and [avoidGenres] are the
+     * previous panel's picks.
      */
     suspend fun suggestions(
         avoid: Collection<String>,
@@ -329,8 +331,14 @@ class LastfmRadioQueue(
         val (week, quarter, overall) = charts
         if (week == null || quarter == null || overall == null) return null
         val artists = random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
-        val genres = random.suggestGenres(source.genresOf(overall, tuning), tuning.suggestPerKind, avoidGenres)
-        return artists.copy(genres = genres)
+        val own = source.genresOf(overall, tuning)
+        // Page 1 of the library is the overall chart above, so only the later pages are new requests.
+        val library = source.libraryArtists(tuning.libraryChartLimit, tuning.libraryChartPages) ?: overall
+        val nearby = source.nearbyGenresOf(library, own, tuning)
+        return artists.copy(
+            genres = random.suggestGenres(own, tuning.suggestPerKind, avoidGenres),
+            nearby = random.suggestGenres(nearby, tuning.suggestPerKind, avoidGenres),
+        )
     }
 
     /**
@@ -342,6 +350,17 @@ class LastfmRadioQueue(
         // The same chart request every station's cold start makes, so it's usually cached.
         val overall = source.topArtists(LastfmPeriod.OVERALL, tuning.topArtistsPerPeriod) ?: return emptyList()
         return source.genresOf(overall, tuning)
+    }
+
+    /**
+     * Genres next to the user's [own] (from [userGenres]), strongest first, for the picker's Nearby
+     * suggestions (SPEC §2 Tag). Slower than [userGenres] on a cold cache (about 60 requests), so the
+     * picker asks for it second. Empty when it can't be worked out.
+     */
+    suspend fun nearbyGenres(own: List<String>): List<String> {
+        val source = readSource() ?: return emptyList()
+        val library = source.libraryArtists(tuning.libraryChartLimit, tuning.libraryChartPages) ?: return emptyList()
+        return source.nearbyGenresOf(library, own, tuning)
     }
 
     private suspend fun readSource(): LastfmRadioDataSource? {
