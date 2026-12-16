@@ -183,7 +183,9 @@ class LastfmRadioQueue(
                 is Opened.Ready -> opened.session to opened.scope
                 is Opened.Failed -> return opened.result
             }
-        val first = resolveBatch(session)
+        // Only the first track before playing: matching a whole batch first took 5–10 s more. The rest
+        // of the batch is fetched while it plays (install() prefetches, keepAhead() fills the queue).
+        val first = resolveBatch(session, tuning.firstBatchSize)
         if (first.isEmpty()) {
             stationScope.cancel()
             return StartResult.NothingPlayable
