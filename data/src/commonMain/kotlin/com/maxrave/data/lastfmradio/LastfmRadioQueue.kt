@@ -102,6 +102,7 @@ class LastfmRadioQueue(
     private val songRepository: SongRepository,
     private val youTube: YouTube,
     private val readConfig: () -> LastfmReadConfig?,
+    private val blocklist: BlocklistStore,
     private val tuning: RadioTuning = RadioTuning(),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -335,7 +336,8 @@ class LastfmRadioQueue(
                     .map { period -> async { source.topArtists(period, tuning.suggestChartLimit) } }
                     .awaitAll()
             }
-        val (week, quarter, overall) = charts
+        // Blocked artists are left out of the charts, so no card offers them.
+        val (week, quarter, overall) = charts.map { chart -> chart?.filterNot { blocklist.current.blocksArtist(it.name) } }
         if (week == null || quarter == null || overall == null) return null
         val artists = random.suggestArtists(week, quarter, overall, avoid.mapTo(HashSet()) { ArtistKey.of(it) }, tuning)
         val own = source.genresOf(overall, tuning)
@@ -411,7 +413,15 @@ class LastfmRadioQueue(
         val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return Opened.Failed(StartResult.NotLoggedIn)
         val stationScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         val session =
-            RadioSession(config, LastfmRadioDataSource(client, user), stationScope, tuning, restoredHistory = restored, catalog = releaseCatalog)
+            RadioSession(
+                config,
+                LastfmRadioDataSource(client, user),
+                stationScope,
+                tuning,
+                restoredHistory = restored,
+                catalog = releaseCatalog,
+                blocked = { blocklist.current },
+            )
         return Opened.Ready(session, stationScope)
     }
 
@@ -529,10 +539,16 @@ class LastfmRadioQueue(
         session: RadioSession,
     ): Deferred<List<ResolvedPick<Track>>> = stationScope.async { resolveBatch(session) }
 
-    private suspend fun resolveBatch(session: RadioSession): List<ResolvedPick<Track>> =
+    private suspend fun resolveBatch(
+        session: RadioSession,
+        size: Int = tuning.batchSize,
+    ): List<ResolvedPick<Track>> =
         try {
             // A Released-filter pick comes with its recording from the release page: nothing to match.
-            session.nextBatch(tuning.batchSize) { pick -> (pick.match ?: matcher.match(pick))?.toTrack() }
+            // A match that turns out blocked (by video or channel) is rejected, and the slot drawn again.
+            session.nextBatch(size) { pick ->
+                (pick.match ?: matcher.match(pick))?.takeUnless { blocklist.current.blocks(it) }?.toTrack()
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {

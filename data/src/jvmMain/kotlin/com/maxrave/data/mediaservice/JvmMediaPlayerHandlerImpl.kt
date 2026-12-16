@@ -75,6 +75,7 @@ import com.maxrave.domain.utils.Resource
 import com.maxrave.domain.utils.connectArtists
 import com.maxrave.domain.utils.isEndlessQueueId
 import com.maxrave.domain.utils.isLastfmRadioId // LFM-RADIO
+import com.maxrave.data.lastfmradio.BlockedQueueGuard // LFM-RADIO
 import com.maxrave.data.lastfmradio.LastfmRadioQueue // LFM-RADIO
 import com.maxrave.domain.utils.toArrayListTrack
 import com.maxrave.domain.utils.toListName
@@ -3369,4 +3370,7 @@ class JvmMediaPlayerHandlerImpl(
     private fun clearMacOSNowPlayingInfo() {
         macOSMediaIntegration?.clearNowPlayingInfo()
     }
+
+    // LFM-RADIO: blocked songs leave every queue (SPEC §2 "Blocked"). Last in the class, so every flow it watches exists.
+    init { getKoin().get<BlockedQueueGuard>().watch(this) }
 }

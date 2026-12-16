@@ -13,6 +13,8 @@ import com.maxrave.data.repository.CommonRepositoryImpl
 import com.maxrave.data.repository.DiscordRepositoryImpl
 import com.maxrave.data.repository.HomeRepositoryImpl
 import com.maxrave.data.repository.ImportRepositoryImpl
+import com.maxrave.data.lastfmradio.BlockedQueueGuard // LFM-RADIO
+import com.maxrave.data.lastfmradio.BlocklistStore // LFM-RADIO
 import com.maxrave.data.lastfmradio.LastfmRadioQueue // LFM-RADIO
 import org.simpmusic.lastfmradio.api.LastfmReadConfig // LFM-RADIO
 import com.maxrave.data.repository.LocalPlaylistRepositoryImpl
@@ -143,5 +145,10 @@ val repositoryModule =
         }
 
         // LFM-RADIO: Last.fm Radio queue (SPEC §3.5). The API key comes from the app module, which owns BuildKonfig.
-        single { LastfmRadioQueue(dataStoreManager = get(), songRepository = get(), youTube = get(), readConfig = { getOrNull<LastfmReadConfig>() }) }
+        single {
+            LastfmRadioQueue(dataStoreManager = get(), songRepository = get(), youTube = get(), readConfig = { getOrNull<LastfmReadConfig>() }, blocklist = get())
+        }
+        // LFM-RADIO: blocked artists and songs (SPEC §2 "Blocked"); each media handler starts the guard on itself.
+        single { BlocklistStore(dataStoreManager = get()) }
+        single { BlockedQueueGuard(store = get()) }
     }
