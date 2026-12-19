@@ -11,7 +11,9 @@ import com.maxrave.data.player.engine.EngineDeck
 import com.maxrave.data.player.engine.FileByteSource
 import com.maxrave.domain.data.player.*
 import com.maxrave.domain.extension.isVideo
+import com.maxrave.data.network.isOnMeteredNetwork
 import com.maxrave.domain.manager.DataStoreManager
+import com.maxrave.domain.manager.NetworkPrefs
 import com.maxrave.domain.mediaservice.automix.TransitionPlan
 import com.maxrave.domain.mediaservice.player.MediaPlayerInterface
 import com.maxrave.domain.mediaservice.player.MediaPlayerListener
@@ -36,6 +38,8 @@ import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.time.TimeSource
+import com.maxrave.common.ITAG
+import com.maxrave.common.MERGING_DATA_TYPE
 
 /**
  * The iOS player. Songs play through AVAudioEngine: two [EngineDeck]s, so a crossfade runs both at once,
@@ -54,6 +58,10 @@ class AvPlayerAdapter internal constructor(
     private val cache: IosAudioCache,
 ) : MediaPlayerInterface {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // Per track, as Android and Desktop count it: a new track starts again from 0.
+    private var retryVideoId: String? = null
+    private var retryCount = 0
     private val audioSettings = IosAudioSettings()
     private val engineDecks = listOf(EngineDeck(audioSettings), EngineDeck(audioSettings))
     private val host = AudioEngineHost(engineDecks)
@@ -98,6 +106,7 @@ class AvPlayerAdapter internal constructor(
     private val notifications = NSNotificationCenter.defaultCenter
     private val observers = mutableListOf<NSObjectProtocol>()
     private val outputs = MutableStateFlow<List<AudioOutput>>(emptyList())
+    private val activeOutputFlow = MutableStateFlow<AudioOutput?>(null)
     private val eightDAvailableFlow = MutableStateFlow(true)
 
     // Crossfade
@@ -126,6 +135,9 @@ class AvPlayerAdapter internal constructor(
         videoPlayer.automaticallyWaitsToMinimizeStalling = true
         // AirPlay as an audio route, streamed from here: the tap (EQ, 8D) only runs on-device.
         videoPlayer.allowsExternalPlayback = false
+        // A player whose video is on screen is paused by default when the app leaves it (screen locked,
+        // another app opened). This one also carries the sound, which goes on as on Android.
+        videoPlayer.audiovisualBackgroundPlaybackPolicy = AVPlayerAudiovisualBackgroundPlaybackPolicyContinuesIfPossible
         host.onConfigurationChange = {
             publishOutputs()
             // iOS stopped the engine for a new route or sample rate. A moment later, so that a pause for
@@ -236,7 +248,7 @@ class AvPlayerAdapter internal constructor(
                 val deck = currentDeck
                 val failure = deck.failure
                 if (failure != null && state != PlayerConstants.STATE_IDLE) {
-                    fail(failure)
+                    failOrRetry(failure)
                 } else if (state == PlayerConstants.STATE_READY) {
                     // A stall mid-track: the engine wants frames the network has not brought yet.
                     setLoading(playWhenReady && deck.starved)
@@ -253,7 +265,7 @@ class AvPlayerAdapter internal constructor(
                         applyPlayback()
                     }
                     AVPlayerItemStatusFailed -> if (state != PlayerConstants.STATE_IDLE) {
-                        fail(item.error?.localizedDescription ?: "Unable to play this stream")
+                        failOrRetry(item.error?.localizedDescription ?: "Unable to play this stream")
                     }
                 }
                 // A stall mid-track: AVPlayer wants to play but is waiting for data.
@@ -309,6 +321,38 @@ class AvPlayerAdapter internal constructor(
         loading = value
         listeners.toList().forEach { it.onIsLoadingChanged(value) }
     }
+    /**
+     * A track that could not be loaded or read: loaded again from where it stopped, twice per track,
+     * then reported. The retry Android (`CrossfadeExoPlayerAdapter`) and Desktop (`MpvPlayerAdapter`)
+     * make on a source error, `maxRetryCount = 2` like theirs, with the stored format invalidated as
+     * they do. Loading again asks for fresh links, which runs the extractor's tiers once more.
+     */
+    private fun failOrRetry(message: String) {
+        val videoId = currentMediaItem?.mediaId
+        if (videoId != null) {
+            if (retryVideoId != videoId) {
+                retryVideoId = videoId
+                retryCount = 0
+            }
+            if (retryCount < MAX_RETRY_COUNT) {
+                retryCount++
+                Logger.w(TAG, "Retrying playback (attempt $retryCount/$MAX_RETRY_COUNT) for $videoId: $message")
+                val resumePosition = currentPosition.coerceAtLeast(0)
+                // iOS resolves a fresh link on every load and never plays the stored one, so the
+                // invalidation can run beside the reload; it only keeps the stored row honest.
+                scope.launch(Dispatchers.IO) {
+                    runCatching {
+                        streams.invalidateFormat(videoId)
+                        streams.invalidateFormat("${MERGING_DATA_TYPE.VIDEO}$videoId")
+                    }
+                }
+                load(resumePosition)
+                return
+            }
+        }
+        fail(message)
+    }
+
     private fun fail(message: String) {
         engineDecks.forEach { it.playing = false }
         host.pause()
@@ -430,11 +474,15 @@ class AvPlayerAdapter internal constructor(
                 null
             } else {
                 withContext(Dispatchers.IO) {
-                    streams.getStream(dataStore, id, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
+                    // A track partly cached keeps the quality its bytes were stored in, whatever the network is now.
+                    val keepItag = cache.partialItag(id)?.takeIf { it !in ITAG.VIDEO }
+                    streams.getStream(dataStore, id, false, false, audioMimeType = "audio/mp4", keepItag = keepItag).filterNotNull().firstOrNull()
                 }
             }
         if (audio != null && !audio.contains(".m3u8")) {
-            val url = NSURL.URLWithString(audio) ?: error("Invalid stream URL")
+            // The engine reads through the app's own session; the URL is only for AVPlayer's fallback,
+            // so it goes through IosStreamRelay like every URL AVPlayer opens.
+            val url = NSURL.URLWithString(IosStreamRelay.wrap(audio)) ?: error("Invalid stream URL")
             return PlaybackSource.Engine(cache.openReader(id, audio), url)
         }
         // HLS combines audio/video in a format AVFoundation can decode without the separate
@@ -443,8 +491,17 @@ class AvPlayerAdapter internal constructor(
             audio ?: withContext(Dispatchers.IO) {
                 streams.getStream(dataStore, id, false, wantsVideo, muxed = true).filterNotNull().firstOrNull()
             }
-        val url = muxed?.let { NSURL.URLWithString(it) } ?: error("No playable stream was returned")
-        return PlaybackSource.Video(AVPlayerItem.playerItemWithURL(url))
+        val url = muxed?.let { NSURL.URLWithString(IosStreamRelay.wrap(it)) } ?: error("No playable stream was returned")
+        val item = AVPlayerItem.playerItemWithURL(url)
+        if (wantsVideo) {
+            // The HLS playlist lists every resolution and AVPlayer picks among them, so the Media quality
+            // choice for this network is applied as its ceiling.
+            val label =
+                dataStore.getString(NetworkPrefs.MOBILE_VIDEO_QUALITY).first()?.takeIf { isOnMeteredNetwork() && it.isNotEmpty() }
+                    ?: dataStore.videoQuality.first()
+            videoSquare(label)?.let { item.preferredMaximumResolution = it }
+        }
+        return PlaybackSource.Video(item)
     }
 
     /** What AVPlayer plays when the engine cannot read [source]; a file gets the duration repair AVFoundation needs. */
@@ -559,7 +616,7 @@ class AvPlayerAdapter internal constructor(
                 if (pendingSeekPosition > 0) videoPlayer.seekToTime(CMTimeMakeWithSeconds(pendingSeekPosition / 1000.0, 1000))
                 applyPlayback()
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { if (request == generation) fail(error.message ?: "Playback failed") }
+            catch (error: Exception) { if (request == generation) failOrRetry(error.message ?: "Playback failed") }
         }
     }
 
@@ -579,7 +636,10 @@ class AvPlayerAdapter internal constructor(
         if (LiveStreamRegistry.isLive(next.mediaId) || downloadedAudio(next.mediaId) != null) return
         if (cache.completeFile(next.mediaId) != null) return
         scope.launch(Dispatchers.IO) {
-            val url = streams.getStream(dataStore, next.mediaId, false, false, audioMimeType = "audio/mp4").filterNotNull().firstOrNull()
+            // A prefetch already part way keeps its quality, as playback does: the cache goes on from
+            // where it stopped, so the new link must be the same stream.
+            val keepItag = cache.partialItag(next.mediaId)?.takeIf { it !in ITAG.VIDEO }
+            val url = streams.getStream(dataStore, next.mediaId, false, false, audioMimeType = "audio/mp4", keepItag = keepItag).filterNotNull().firstOrNull()
             if (url != null && !url.contains(".m3u8")) cache.prefetch(next.mediaId, url)
         }
     }
@@ -702,7 +762,7 @@ class AvPlayerAdapter internal constructor(
 
     private fun checkCrossfade() {
         if (crossfadeJob?.isActive == true || fadingDeck != null || crossfadeGaveUpGeneration == generation) return
-        if (!crossfadeEnabled || crossfadeSuppressed || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
+        if (!crossfadeEnabled || crossfadeSuppressed || crossfadeHeldBySleepTimer || repeatMode == PlayerConstants.REPEAT_MODE_ONE) return
         // Both tracks must be on the engine: video and HLS play through AVPlayer.
         if (backend != Backend.ENGINE) return
         if (state != PlayerConstants.STATE_READY) return
@@ -753,7 +813,8 @@ class AvPlayerAdapter internal constructor(
         val outgoing = currentDeck
         val incoming = otherDeck
 
-        fun stillWanted() = requestGeneration == generation && playWhenReady && !released
+        // The sleep timer can be set while the next track is getting ready.
+        fun stillWanted() = requestGeneration == generation && playWhenReady && !released && !crossfadeHeldBySleepTimer
 
         fun dropIncoming(giveUp: Boolean) {
             incoming.stop()
@@ -1031,11 +1092,20 @@ class AvPlayerAdapter internal constructor(
             it.onMediaItemTransition(currentMediaItem, PlayerConstants.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED)
         }
     }
-    override fun removeMediaItem(index: Int) = removeMediaItems(index, index + 1) {}
+    override fun removeMediaItem(index: Int) = mutate {
+        if (index !in items.indices) return@mutate
+        // A next track still being prepared for a fade is found by its position, which this moves: it is
+        // dropped, and the next look at the fade prepares it again. A running fade holds no position.
+        if (fadingDeck == null) abortCrossfade()
+        removeRange(index, index + 1)
+    }
     override fun removeMediaItems(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit) = mutate {
         if (fromIndex !in 0..items.size || toIndex !in fromIndex..items.size) { onRemoved(emptyList()); return@mutate }
         // A fade remembers nothing by position here, but its incoming track must not vanish under it.
         if (fadingDeck != null || crossfadeJob?.isActive == true) { onRemoved(emptyList()); return@mutate }
+        removeRange(fromIndex, toIndex, onRemoved)
+    }
+    private fun removeRange(fromIndex: Int, toIndex: Int, onRemoved: (List<String>) -> Unit = {}) {
         val oldIndex = index
         val removedCurrent = oldIndex in fromIndex until toIndex
         val removedItems = items.subList(fromIndex, toIndex).toList()
@@ -1189,6 +1259,9 @@ class AvPlayerAdapter internal constructor(
      */
     override val audioOutputs: StateFlow<List<AudioOutput>> get() = outputs
 
+    /** The route is the system's own answer here, so its first port is never a guess. */
+    override val activeOutput: StateFlow<AudioOutput?> get() = activeOutputFlow
+
     override fun refreshAudioOutputs() = mutate { publishOutputs() }
 
     private fun publishOutputs() {
@@ -1211,11 +1284,19 @@ class AvPlayerAdapter internal constructor(
                         name = if (kind == AudioOutputKind.DEVICE_SPEAKER) UIDevice.currentDevice.name else port.portName,
                         kind = kind,
                         isActive = true,
+                        key =
+                            when (kind) {
+                                AudioOutputKind.DEVICE_SPEAKER -> "speaker"
+                                AudioOutputKind.WIRED -> "wired"
+                                else -> "${kind.name.lowercase()}:${port.portName}"
+                            },
                     )
                 }
+        activeOutputFlow.value = outputs.value.firstOrNull()
     }
 
     override var crossfadeSuppressed = false
+    override var crossfadeHeldBySleepTimer = false
     override var albumTrackIds: Set<String> = emptySet()
     override var skipSilenceEnabled = false
     override fun addListener(listener: MediaPlayerListener) { listeners.add(listener) }
@@ -1232,6 +1313,7 @@ class AvPlayerAdapter internal constructor(
     private companion object {
         const val TAG = "AvPlayerAdapter"
         const val TICK_MS = 100L
+        const val MAX_RETRY_COUNT = 2
         const val PREPARE_LEAD_MS = 1_500L
         const val PLAN_TOLERANCE_MS = 1_000L
         const val READY_TIMEOUT_MS = 8_000L
@@ -1259,4 +1341,14 @@ class AvPlayerAdapter internal constructor(
         const val WAVEFORM_ATTEMPTS = 40
         const val WAVEFORM_RETRY_MS = 500L
     }
+}
+
+/**
+ * The ceiling for a "1080p" / "720p" / "360p" label: a square whose side is that height's 16:9 width,
+ * so a landscape video stops at that height and a portrait one at the same long side.
+ */
+private fun videoSquare(label: String): kotlinx.cinterop.CValue<platform.CoreGraphics.CGSize>? {
+    val height = label.removeSuffix("p").toIntOrNull() ?: return null
+    val side = height * 16.0 / 9.0
+    return platform.CoreGraphics.CGSizeMake(side, side)
 }

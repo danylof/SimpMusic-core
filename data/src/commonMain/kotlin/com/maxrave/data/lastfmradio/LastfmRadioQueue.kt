@@ -16,6 +16,7 @@ import com.maxrave.domain.repository.SongRepository
 import com.maxrave.domain.utils.LASTFM_RADIO_PLAYLIST_ID
 import com.maxrave.domain.utils.toTrack
 import com.maxrave.kotlinytmusicscraper.YouTube
+import com.maxrave.ktorext.network.AppNetwork
 import com.maxrave.logger.Logger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -143,6 +144,9 @@ class LastfmRadioQueue(
         data object NoApiKey : StartResult
 
         data object NotLoggedIn : StartResult
+
+        /** "Downloaded music only" is on: a station needs Last.fm and YouTube Music. */
+        data object Offline : StartResult
 
         /** Last.fm or YouTube Music gave nothing playable for the first batch. */
         data object NothingPlayable : StartResult
@@ -285,6 +289,9 @@ class LastfmRadioQueue(
         handler: MediaPlayerHandler,
         playlistId: String,
     ) {
+        // The sleep timer stops at the end of the queue, so nothing is added after it. With "Downloaded music
+        // only" on nothing new could play. The next track change asks again, should either be turned off.
+        if (handler.sleepTimerState.value.atQueueEnd || AppNetwork.current.offlineOnly) return
         scope.launch {
             // A batch is already on its way; keepAhead() checks again once it lands.
             if (!lock.tryLock()) return@launch
@@ -412,6 +419,7 @@ class LastfmRadioQueue(
         restored: List<RadioPick>,
     ): Opened {
         val client = client ?: return Opened.Failed(StartResult.NoApiKey)
+        if (AppNetwork.current.offlineOnly) return Opened.Failed(StartResult.Offline)
         val user = dataStoreManager.lastfmUsername.first().takeIf { it.isNotBlank() } ?: return Opened.Failed(StartResult.NotLoggedIn)
         val stationScope = CoroutineScope(scope.coroutineContext + SupervisorJob(scope.coroutineContext[Job]))
         val session =
